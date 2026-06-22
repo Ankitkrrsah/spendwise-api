@@ -1,6 +1,10 @@
 import uuid
 import psycopg2
-from fastapi import APIRouter, Depends, HTTPException, status
+from datetime import date
+from decimal import Decimal
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from core.security import verify_token
 from db.database import get_db
@@ -75,25 +79,71 @@ def create_expense(
 
 @router.get("", response_model=list[ExpenseResponse])
 def get_expenses(
+    category: Optional[str] = Query(None, description="Filter by category name"),
+    startDate: Optional[date] = Query(None, description="Filter by start date"),
+    endDate: Optional[date] = Query(None, description="Filter by end date"),
+    minAmount: Optional[Decimal] = Query(None, description="Filter by minimum amount"),
+    maxAmount: Optional[Decimal] = Query(None, description="Filter by maximum amount"),
     db=Depends(get_db),
     user_id: str = Depends(get_current_user_id),
 ):
     try:
-        with db.cursor() as cursor:
-            cursor.execute(
-                f"""
-                SELECT {EXPENSE_FIELDS}
-                FROM expenses e
-                LEFT JOIN categories c ON c.id = e.category_id
-                WHERE e.user_id = %s
-                ORDER BY e.expense_date DESC, e.created_at DESC;
-                """,
-                (user_id,),
+        if startDate and endDate and startDate > endDate:
+            raise HTTPException(
+                status_code=400,
+                detail="startDate cannot be after endDate"
             )
-            return cursor.fetchall()
-    except Exception:
-        raise HTTPException(status_code=500, detail="Internal server error")
 
+        if (
+            minAmount is not None
+            and maxAmount is not None
+            and minAmount > maxAmount
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="minAmount cannot be greater than maxAmount"
+            )
+
+        conditions = ["e.user_id = %s"]
+        params = [user_id]
+
+        if category:
+            conditions.append("c.name ILIKE %s")
+            params.append(f"%{category}%")
+
+        if startDate:
+            conditions.append("e.expense_date >= %s")
+            params.append(startDate)
+
+        if endDate:
+            conditions.append("e.expense_date <= %s")
+            params.append(endDate)
+
+        if minAmount is not None:
+            conditions.append("e.amount >= %s")
+            params.append(minAmount)
+
+        if maxAmount is not None:
+            conditions.append("e.amount <= %s")
+            params.append(maxAmount)
+
+        query = f"""
+            SELECT {EXPENSE_FIELDS}
+            FROM expenses e
+            LEFT JOIN categories c ON c.id = e.category_id
+            WHERE {" AND ".join(conditions)}
+            ORDER BY e.expense_date DESC, e.created_at DESC;
+        """
+
+        with db.cursor() as cursor:
+            cursor.execute(query, tuple(params))
+            return cursor.fetchall()
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"Error fetching expenses: {e}")
+        raise HTTPException(status_code=500, detail="Internal server error")
 
 @router.get("/{expense_id}", response_model=ExpenseResponse)
 def get_expense(
